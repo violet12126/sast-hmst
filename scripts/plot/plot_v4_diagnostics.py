@@ -41,7 +41,7 @@ from matplotlib.colors import Normalize                       # noqa: E402
 from models.sast_v4 import SASTv4                             # noqa: E402
 from models.sast_nodes import band_centroid_if                # noqa: E402
 from scripts.data.build_cnn_tfr_dataset import (              # noqa: E402
-    CLASS_NAMES, N_CLASS, build_split, load_pools,
+    CLASS_NAMES, N_CLASS, build_split, dedup_train_pool, load_pools,
 )
 from scripts.plot.tfr_render import F_MAX, tfr_to_rgb         # noqa: E402
 from sast_viz import _plot_fft_panel, _plot_w_i_panel         # noqa: E402
@@ -84,12 +84,24 @@ def main():
     ap.add_argument('--no_delta_omega', action='store_true',
                     help='不建 Δω 头 (加载去 Δω 的权重时必须)')
     ap.add_argument('--tag', default='')
+    ap.add_argument('--dedup', action='store_true',
+                    help='切分前按内容去重 (与 --dedup 训练的 checkpoint 对齐索引口径)')
     args = ap.parse_args()
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     X, y, Xte, yte = load_pools(args.data)
     y = np.asarray(y)
+    if args.dedup:
+        # 与 --dedup 训练的 checkpoint 对齐: 先剔除重复再切分, 否则下标空间
+        # 不同 (同一 SEED 在不同长度数组上的置换完全不同)
+        X, y, nd = dedup_train_pool(X, y)
+        y = np.asarray(y)
+        print(f'去重: 剔除 {nd} 份重复副本, 保留 {len(y)}')
     splits = build_split(y, np.asarray(yte))
+    role = {}
+    for k in ('train', 'val'):
+        for c_, i_ in splits[k]:
+            role[(c_, i_)] = k
 
     model = SASTv4(use_gat=True, low_beta_max_hz=args.beta_lo,
                    beta_ramp_hi_hz=args.beta_hi,
@@ -190,7 +202,8 @@ def main():
         _plot_fft_panel(fig.add_subplot(gs[1, 3]), x, FS, args.fmax,
                         node_if, w_i, colors, names, label='(f)')
 
-        fig.suptitle(f'class {c} — {CLASS_NAMES[c]}  (train pool #{idx})  '
+        fig.suptitle(f'class {c} — {CLASS_NAMES[c]}  '
+                     f'({role.get((c, idx), "unassigned")} pool #{idx})  '
                      f'β ramp [{model.low_beta_max_hz:g}, '
                      f'{model.beta_ramp_hi_hz:g}) Hz\n'
                      f'jet, vmin=0, vmax=per-image peak, 0–{args.fmax:g} Hz',

@@ -66,12 +66,32 @@ SPLIT_ORDER = {'train': 0, 'val': 1, 'test': 2}
 
 
 def load_v4(ckpt: Path, device: torch.device) -> SASTv4:
-    model = SASTv4(use_gat=True).to(device).eval()
+    """按 checkpoint 里保存的训练参数重建结构 (2026-11-24)。
+
+    v4_gat_r1 起训练默认 use_absence_gate=False / no_delta_omega=True,
+    结构与旧的默认值不同; 若不按 args 重建, mlp_dw 等 key 会不匹配。
+    """
     ck = torch.load(ckpt, map_location=device, weights_only=False)
+    a = ck.get('args', {}) or {}
+    if not isinstance(a, dict):
+        a = vars(a)
+    model = SASTv4(
+        use_gat=True,
+        gat_kwargs=dict(
+            use_absence_gate=bool(a.get('use_absence_gate', True)),
+            no_edges=bool(a.get('no_edges', False)),
+            use_delta_omega=not bool(a.get('no_delta_omega', False)),
+            feat_norm=a.get('feat_norm', 'cross_node'),
+        )).to(device).eval()
     sd = ck.get('state_dict', ck)
-    model.load_state_dict(sd)
+    missing, unexpected = model.load_state_dict(sd, strict=False)
+    extra = set(missing) - {'gat.loge_mu', 'gat.loge_std'}
+    if extra or unexpected:
+        raise RuntimeError(f'权重不匹配: missing={missing} unexpected={unexpected}')
     print(f'v4 权重 {ckpt}  (epoch {ck.get("epoch", "?")}, '
-          f'val_loss {ck.get("val_loss", float("nan"))})')
+          f'val_loss {ck.get("val_loss", float("nan"))}, '
+          f'gate={a.get("use_absence_gate", True)}, '
+          f'dw={not a.get("no_delta_omega", False)})')
     return model
 
 

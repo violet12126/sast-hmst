@@ -180,6 +180,10 @@ def main():
                     help='random=旧随机分层切分; block=第 2 章 32 工况链无重叠切分')
     ap.add_argument('--condition_file', type=Path,
                     default=Path(r'D:\aifile\new_ts2vec0\condition_split.npz'))
+    ap.add_argument('--snr_db', type=float, default=None,
+                    help='加噪条件 (dB): 逐样本功率 + (base_seed, 全局下标, snr) '
+                         '确定性种子; 缺省=干净. 建议配合独立的 --out 目录')
+    ap.add_argument('--noise_seed', type=int, default=2026)
     args = ap.parse_args()
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -224,6 +228,14 @@ def main():
                 items = kept
             for k, (c, i) in enumerate(items):
                 x = X_by[split][i]
+                if args.snr_db is not None:
+                    from scripts.data.awgn import add_awgn
+                    x = add_awgn(np.asarray(x, np.float32).reshape(-1),
+                                 int(i), float(args.snr_db), args.noise_seed)
+                if args.snr_db is not None:
+                    from scripts.data.awgn import add_awgn
+                    x = add_awgn(np.asarray(x, np.float32).reshape(-1),
+                                 int(i), float(args.snr_db), args.noise_seed)
                 mag, freqs, t = fn(x)
                 out = args.out / arm / split / f'c{c}_p{i:05d}.jpg'
                 save_tfr_jpg(mag, freqs, t, out)

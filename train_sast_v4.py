@@ -77,7 +77,8 @@ def batch_indices(pairs, batch: int, rng: np.random.Generator):
 def run_batches(model, X, pairs, batch, rng, device, opt=None,
                 lambda_z: float = 0.002,
                 lambda_tear_bpf: float = 5.0,
-                lambda_tear_2x: float = 60.0):
+                lambda_tear_2x: float = 60.0,
+                lambda_w_temporal: float = 0.1):
     """跑一批数据; opt 为 None 时只评估。返回 (loss_sum, parts_sum, n)。"""
     tot, parts_sum, n = 0.0, {}, 0
     train = opt is not None
@@ -91,7 +92,8 @@ def run_batches(model, X, pairs, batch, rng, device, opt=None,
                 T, d['S_base'], d['w_node'], d['freqs'],
                 lambda_tear_bpf=lambda_tear_bpf,
                 lambda_tear_2x=lambda_tear_2x,
-                z_w=d.get('z_w'), lambda_z=lambda_z)
+                z_w=d.get('z_w'), lambda_z=lambda_z,
+                lambda_w_temporal=lambda_w_temporal)
         if train:
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -150,28 +152,54 @@ def main():
                     help='BPF 带撕裂权重 (实测 λ=5 → β*≈0.90-0.95)')
     ap.add_argument('--lambda_tear_2x', type=float, default=60.0,
                     help='2xBPF 带撕裂权重 (实测 λ=60 → 空转~0.35, 加载 0.80-1.0)')
+    ap.add_argument('--lambda_w_temporal', type=float, default=0.1,
+                    help='硬带 w 沿时间方差的护栏权重 (默认 0.1; 只在逐帧熵口径下'
+                         '作为残余毛刺的保险, 不是主力约束)')
     ap.add_argument('--use_absence_gate', action='store_true',
                     help='启用旧的手工缺席门控 (默认关闭: 固定区间 + bias=0)')
     ap.add_argument('--no_delta_omega', action='store_true',
                     help='不建 Δω 头 (实测 mean|Δω|≤0.10 Hz)')
     ap.add_argument('--no_edges', action='store_true',
                     help='消融: 跳过图消息传递 (等价 3 节点独立 MLP)')
+    ap.add_argument('--feat_norm', default='cross_node',
+                    choices=['cross_node', 'fixed_node'],
+                    help='logE 归一化口径。cross_node=跨节点标准化 (默认; '
+                         'no_edges 时仍保留"三兄弟相对亮度", 测纯消息传递增量); '
+                         'fixed_node=训练集逐节点固定 mu/std (真正的孤立单节点 '
+                         '基线; 严禁用沿时间归一化)')
     ap.add_argument('--dedup', action='store_true',
                     help='切分前按内容哈希去重 (训练池内部 + test vs train/val)')
+    ap.add_argument('--split', default='random', choices=['random', 'block'],
+                    help='random=旧的随机分层切分; block=第 2 章的 32 工况链 '
+                         'Block 无重叠切分 (训练/验证在 block_train 内再按位置切)')
+    ap.add_argument('--condition_file', type=Path,
+                    default=Path(r'D:\aifile\new_ts2vec0\condition_split.npz'),
+                    help='Block 切分索引 (第 2 章 rebuild_conditions.py 的产物)')
     args = ap.parse_args()
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
-    X, y, _, _ = load_pools(args.data)
-    if args.dedup:
-        X, y, nd = dedup_train_pool(X, y)
-        print(f'去重: 训练池剔除 {nd} 份重复副本 ({len(y)} 条保留)')
-    # 只用训练池; build_split 的 test 分支此处不使用 (传 y 仅为满足签名),
-    # 目的是让 train/val 与下游 CNN 的划分逐样本一致 (SEED=42)。
-    splits = build_split(y, y)
-    tr, va = splits['train'], splits['val']
+    if args.split == 'block':
+        # 第 2 章的 Block 无重叠切分: 32 条工况链, 9 窗隔离带
+        from scripts.data.block_split import (
+            load_all_pools, load_block_split, summarize,
+        )
+        X, y = load_all_pools(args.data)
+        spl = load_block_split(args.condition_file, data_path=args.data)
+        print(summarize(spl, np.asarray(y)))
+        tr = [(int(y[i]), int(i)) for i in spl['train']]
+        va = [(int(y[i]), int(i)) for i in spl['val']]
+    else:
+        X, y, _, _ = load_pools(args.data)
+        if args.dedup:
+            X, y, nd = dedup_train_pool(X, y)
+            print(f'去重: 训练池剔除 {nd} 份重复副本 ({len(y)} 条保留)')
+        # 只用训练池; build_split 的 test 分支此处不使用 (传 y 仅为满足签名),
+        # 目的是让 train/val 与下游 CNN 的划分逐样本一致 (SEED=42)。
+        splits = build_split(y, y)
+        tr, va = splits['train'], splits['val']
     if args.limit:
         def cap(ps):
             out, cnt = [], {}
@@ -183,13 +211,30 @@ def main():
         tr, va = cap(tr), cap(va)
 
     print(f'device={device}  train={len(tr)}  val={len(va)}  '
-          f'节点={NODE_NAMES}')
+          f'节点={NODE_NAMES}  edges={"off" if args.no_edges else "on"}  '
+          f'feat_norm={args.feat_norm}')
 
     model = SASTv4(use_gat=not args.no_gat,
                    gat_kwargs=dict(use_absence_gate=args.use_absence_gate,
                                    no_edges=args.no_edges,
-                                   use_delta_omega=not args.no_delta_omega)
+                                   use_delta_omega=not args.no_delta_omega,
+                                   feat_norm=args.feat_norm)
                    ).to(device)
+
+    if args.feat_norm == 'fixed_node' and not args.no_gat:
+        # 训练前扫一遍**训练池**统计逐节点 logE 的 mu/std (只用 tr, 不碰 val)。
+        # 统计量存进 buffer 并随 checkpoint 保存, 推理时口径一致。
+        model.gat.start_loge_stats()
+        with torch.no_grad():
+            for s in range(0, len(tr), 32):
+                ii = [i for _, i in tr[s:s + 32]]
+                xb = torch.from_numpy(np.asarray(X[ii], np.float32)).to(device)
+                model(xb, return_detail=True, detach_frontend=True)
+        model.gat.finish_loge_stats()
+        mu, sd = model.gat.loge_mu.flatten(), model.gat.loge_std.flatten()
+        print('logE 统计 (训练池固定): mu=' +
+              ' '.join(f'{v:.3f}' for v in mu.tolist()) + '  std=' +
+              ' '.join(f'{v:.3f}' for v in sd.tolist()))
     n_par = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f'可训练参数 = {n_par:,}'
           + ('  (--no_gat: 无参数, 仅前向诊断)' if args.no_gat else ''))
@@ -205,14 +250,16 @@ def main():
 
     kw = dict(lambda_z=args.lambda_z,
               lambda_tear_bpf=args.lambda_tear_bpf,
-              lambda_tear_2x=args.lambda_tear_2x)
+              lambda_tear_2x=args.lambda_tear_2x,
+              lambda_w_temporal=args.lambda_w_temporal)
     for ep in range(1, args.epochs + 1):
         tr_loss, tr_parts, _ = run_batches(model, X, tr, args.batch, rng,
                                            device, opt, **kw)
         va_loss, va_parts, _ = run_batches(model, X, va, args.batch, rng,
                                            device, None, **kw)
         w_str = ' '.join(f'{k.split("_", 1)[1]}={va_parts.get(k, 0):.2f}'
-                         for k in va_parts if k.startswith('w_'))
+                         for k in va_parts
+                         if k.startswith('w_') and k != 'w_temporal')
         z_str = ' '.join(f'{k.split("_", 1)[1]}={va_parts.get(k, 0):.2f}'
                          for k in va_parts
                          if k.startswith('z_') and k != 'z_l2')
@@ -231,7 +278,8 @@ def main():
               f'val={va_loss:.4f}  [re={va_parts.get("re_2d", 0):.3f} '
               f'tearB={va_parts.get("tear_bpf", 0):.4f} '
               f'tear2x={va_parts.get("tear_2x", 0):.4f} '
-              f'z2={va_parts.get("z_l2", 0):.4f}]  w({w_str})  z({z_str})  '
+              f'z2={va_parts.get("z_l2", 0):.4f} '
+              f'wt={va_parts.get("w_temporal", 0):.4f}]  w({w_str})  z({z_str})  '
               f'({time.time()-t0:.0f}s){star}')
         if n_par and ep - best_ep >= args.patience:
             print(f'  早停: {args.patience} 轮验证损失未下降')

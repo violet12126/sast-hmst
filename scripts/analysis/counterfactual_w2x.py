@@ -113,6 +113,10 @@ def main():
     ap.add_argument('--arch', default='tfspecnet_lite')
     ap.add_argument('--freq_zones', type=int, default=32)
     ap.add_argument('--classes', default='0')
+    ap.add_argument('--split_protocol', default='random',
+                    choices=['random', 'block'])
+    ap.add_argument('--condition_file', type=Path,
+                                        default=Path(r'D:/aifile/new_ts2vec0/condition_split.npz'))
     ap.add_argument('--per_class', type=int, default=59)
     ap.add_argument('--force_value', type=float, default=0.90)
     ap.add_argument('--bg_pct', type=float, default=15.0)
@@ -122,8 +126,16 @@ def main():
     args = ap.parse_args()
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    X, y, Xte, yte = load_pools(args.data)
-    splits = build_split(y, yte)
+    if args.split_protocol == 'block':
+        from scripts.data.block_split import load_all_pools, load_block_split
+        X, y = load_all_pools(args.data)
+        _spl = load_block_split(args.condition_file, data_path=args.data)
+        splits = {k: [(int(y[i]), int(i)) for i in _spl[k]]
+                  for k in ('train', 'val', 'test')}
+        Xte = X
+    else:
+        X, y, Xte, yte = load_pools(args.data)
+        splits = build_split(y, yte)
     cnn = build_cnn(args, device)
     sast = build_sast(args.sast_checkpoint, device)
     train_idx = [i for _, i in splits['train']]

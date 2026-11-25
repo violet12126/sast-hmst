@@ -106,6 +106,27 @@ def sast_tfr_fn(model: SASTv4, device: torch.device):
     return fn
 
 
+def stft_tfr_fn():
+    """普通 STFT 基线 -> (mag, freqs, t)。
+
+    与 SAST 的**长窗**同分辨率: 1024 点 Hann 窗、1 ms 步长、center=True,
+    频率栅格 0.977 Hz。选 Hann 而非高斯: 这是不加任何自适应处理的教科书
+    STFT, 作为"固定窗"下界; 不用 SAST 的双窗/挤压组件, 避免基线偷用方法
+    本身的归纳偏置。
+    """
+    win = torch.hann_window(1024, periodic=False)
+
+    def fn(x):
+        xt = torch.from_numpy(np.asarray(x, np.float32))
+        X = torch.stft(xt, n_fft=1024, hop_length=1, window=win,
+                       center=True, return_complex=True)
+        mag = X.abs().numpy()                       # [513, T]
+        freqs = np.arange(mag.shape[0]) * (FS / 1024.0)
+        t = np.arange(mag.shape[1], dtype=np.float64) / FS
+        return mag, freqs, t
+    return fn
+
+
 def wsst_tfr_fn():
     """WSST1 -> (mag, freqs, t)。复用 v3 版 WsstArm, 保证两臂同源。"""
     from scripts.data.build_cnn_tfr_dataset import WsstArm
@@ -149,19 +170,35 @@ def main():
     ap.add_argument('--sast_ckpt', type=Path,
                     default=ROOT / 'sast_checkpoints' / 'v4_gat2' / 'best.pt')
     ap.add_argument('--out', type=Path, default=ROOT / 'cnn_tfr_dataset_v4')
-    ap.add_argument('--arm', default='sast', choices=['sast', 'wsst', 'all'])
+    ap.add_argument('--arm', default='sast', choices=['sast', 'wsst', 'stft', 'all'])
     ap.add_argument('--splits', default='train,val,test')
     ap.add_argument('--limit', type=int, default=0,
                     help='每个 split 每类只出 N 张 (冒烟用; 此时不合并 manifest)')
     ap.add_argument('--tag', default='full')
+    ap.add_argument('--split_protocol', dest='split_protocol',
+                    default='random', choices=['random', 'block'],
+                    help='random=旧随机分层切分; block=第 2 章 32 工况链无重叠切分')
+    ap.add_argument('--condition_file', type=Path,
+                    default=Path(r'D:\aifile\new_ts2vec0\condition_split.npz'))
     args = ap.parse_args()
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    X_tr, y_tr, X_te, y_te = load_pools(args.data)
-    splits = build_split(y_tr, y_te)
-    summarize(splits)
+    if args.split_protocol == 'block':
+        from scripts.data.block_split import load_all_pools, load_block_split
+        X_all, y_all = load_all_pools(args.data)
+        spl = load_block_split(args.condition_file, data_path=args.data)
+        splits = {k: [(int(y_all[i]), int(i)) for i in spl[k]]
+                  for k in ('train', 'val', 'test')}
+        # Block 协议的索引是 concat(X, Xte) 上的全局下标, 三个 split 同源
+        X_by = {k: X_all for k in ('train', 'val', 'test')}
+        summarize(splits)
+    else:
+        X_tr, y_tr, X_te, y_te = load_pools(args.data)
+        splits = build_split(y_tr, y_te)
+        X_by = {'train': X_tr, 'val': X_tr, 'test': X_te}
+        summarize(splits)
 
-    arms = ['sast', 'wsst'] if args.arm == 'all' else [args.arm]
+    arms = ['sast', 'wsst', 'stft'] if args.arm == 'all' else [args.arm]
     models = {}
     if 'sast' in arms:
         models['sast'] = load_v4(args.sast_ckpt, device)
@@ -169,9 +206,12 @@ def main():
     wanted = [s.strip() for s in args.splits.split(',') if s.strip()]
     rows = []
     for arm in arms:
-        fn = (sast_tfr_fn(models['sast'], device) if arm == 'sast'
-              else wsst_tfr_fn())
-        source = 'sast_v4' if arm == 'sast' else 'wsst1'
+        fn, source = {
+            'sast': (lambda: sast_tfr_fn(models['sast'], device), 'sast_v4'),
+            'wsst': (wsst_tfr_fn, 'wsst1'),
+            'stft': (stft_tfr_fn, 'stft_1024hann'),
+        }[arm]
+        fn = fn()
         print(f'\n[{arm}] 就绪', flush=True)
         for split in wanted:
             items = splits[split]
@@ -183,7 +223,7 @@ def main():
                         seen[c] = seen.get(c, 0) + 1
                 items = kept
             for k, (c, i) in enumerate(items):
-                x = X_tr[i] if split != 'test' else X_te[i]
+                x = X_by[split][i]
                 mag, freqs, t = fn(x)
                 out = args.out / arm / split / f'c{c}_p{i:05d}.jpg'
                 save_tfr_jpg(mag, freqs, t, out)

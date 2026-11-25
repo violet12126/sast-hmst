@@ -6,8 +6,13 @@ v4 与 CNN 完全解耦 —— 这里**没有** SupCon / 分类项, 只有时频
     L = ½·[H2(BPF)  + λ_tear,BPF · L_tear(BPF)]
       + ½·[H2(2xBPF) + λ_tear,2x  · L_tear(2xBPF)]
       + λ_z · mean(z_w²)
+      + λ_wt · mean_t var(w)
 
-  两项物理博弈: **聚能推力** H2(带内二维 Rényi 熵, 越低越集中) 对
+  H2 自 2026-11-21 起为**逐帧**频率 Rényi-2 熵 (见 ``_h2_band``): 联合口径
+  H(f,t) = H(f|t) + H(t) 会被"亮帧不挤、暗帧狠挤"的跨帧能量调制白嫖 7.6 nats,
+  而合法目标只有 2.9-3.2 nats。逐帧归一化后该通道严格零收益。
+
+  两项物理博弈: **聚能推力** H2(带内逐帧 Rényi 熵, 越低越集中) 对
   **时间撕裂阻力** L_tear(相对 S_base 的 50 ms 尺度 TV 增量平方 hinge)。
   两带必须**成对平均**再求和 —— renyi_2d_loss 旧口径返回的是两带均值,
   若外层再直接乘 λ, 实际权重会翻倍 (与 1D β 扫描不同口径)。
@@ -104,17 +109,19 @@ def sast_v4_loss(tfr: torch.Tensor, tfr_base: torch.Tensor,
                  tear_stride: int = 50,
                  z_w: Optional[torch.Tensor] = None,
                  lambda_z: float = 0.002,
+                 lambda_w_temporal: float = 0.1,
                  ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """v4 物理总损失 (两带成对平均)。
 
         L = ½·[H2(BPF)  + λ_t,BPF·tear(BPF)]
           + ½·[H2(2xBPF)+ λ_t,2x ·tear(2xBPF)]
-          + λ_z·mean(z_w²)
+          + λ_z·mean(z_w²) + λ_wt·mean_t var(w)
 
     Args:
         tfr:       [B,F,T] 增强谱 T (可微)
         tfr_base:  [B,F,T] 未挤压底图 S_base (撕裂基准; 也用于诊断 presence)
-        w_node:    [B,N,T] 挤压强度 (仅诊断, 不进损失)
+        w_node:    [B,N,T] 挤压强度。除诊断外, 索引 1: (BPF, 2xBPF) 进入
+                   时序方差护栏 λ_wt·mean_t var(w); LOW_FREQ (索引 0) 不参与
         freqs:     [F] Hz
         lambda_tear_bpf / lambda_tear_2x: 两带撕裂权重。**必须分开设** ——
                    BPF 是双分量拍频带, 实测 λ=5 时 β*≈0.90-0.95; 2xBPF 是
@@ -141,7 +148,16 @@ def sast_v4_loss(tfr: torch.Tensor, tfr_base: torch.Tensor,
     l_phys = (0.5 * (h_bpf + lambda_tear_bpf * t_bpf)
               + 0.5 * (h_2x + lambda_tear_2x * t_2x))
     l_z = (z_w ** 2).mean() if (z_w is not None and lambda_z > 0) else         torch.zeros((), device=tfr.device)
-    total = l_phys + lambda_z * l_z
+
+    # 时序平稳性护栏 (2026-11-21): 只约束两个硬带的 w 沿时间的方差。
+    # 熵项改成逐帧口径后, 跨帧幅度调制的收益已归零, 这一项只用于抑制
+    # 残余的方波式开关。量级很小 (实测 var_t(w_BPF)≈0.27 → 0.1·var≈0.027,
+    # 约占总损失 0.3%), 不是主力约束。
+    if lambda_w_temporal > 0 and w_node.shape[1] > 1:
+        l_wt = w_node[:, 1:, :].var(dim=-1).mean()
+    else:
+        l_wt = torch.zeros((), device=tfr.device)
+    total = l_phys + lambda_z * l_z + lambda_w_temporal * l_wt
 
     with torch.no_grad():
         parts: Dict[str, float] = {
@@ -151,6 +167,7 @@ def sast_v4_loss(tfr: torch.Tensor, tfr_base: torch.Tensor,
             'tear_bpf': float(t_bpf.detach()),
             'tear_2x': float(t_2x.detach()),
             'z_l2': float(l_z.detach()),
+            'w_temporal': float(l_wt.detach()),
         }
         names = [r.name for r in regions]
         for i, nm in enumerate(names):

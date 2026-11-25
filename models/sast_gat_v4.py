@@ -188,7 +188,8 @@ class MinimalPhysicsGAT(nn.Module):
                  w_high_absent: float = 0.20,
                  use_absence_gate: bool = True,
                  no_edges: bool = False,
-                 use_delta_omega: bool = True):
+                 use_delta_omega: bool = True,
+                 feat_norm: str = 'cross_node'):
         super().__init__()
         self.regions = regions if regions is not None else PUMP_TURBINE_REGIONS
         self.N = N = len(self.regions)
@@ -205,6 +206,27 @@ class MinimalPhysicsGAT(nn.Module):
         self.no_edges = no_edges
         # use_delta_omega=False: 不建 Δω 头, delta_hz 恒 0 (实测 mean|Δω|≤0.10 Hz)
         self.use_delta_omega = use_delta_omega
+        # feat_norm: logE 的归一化口径 (2026-11-23, GAT vs 无边 MLP 消融用)
+        #   'cross_node' —— 跨节点 (dim=1) 标准化 (默认, 现行口径)。注意: 即使
+        #                   no_edges=True, 它仍让每个节点看到自己"在三兄弟里
+        #                   相对多亮", 因此测的是**纯消息传递的增量**
+        #   'fixed_node' —— 逐节点用**训练集固定的** mu_n/std_n 标定, 切断
+        #                   dim=1 耦合但保留单节点自身的跨样本能量尺度。
+        #                   这是"孤立单节点"的公平基线 —— 不能改用沿时间
+        #                   (dim=-1) 归一化: 2 s 稳态样本上它会把节点绝对
+        #                   能量彻底抹平, 变成均值 0 的起伏噪声。
+        assert feat_norm in ('cross_node', 'fixed_node'), feat_norm
+        self.feat_norm = feat_norm
+        # 训练集逐节点 logE 统计量 (由 train 侧调用 set_loge_stats 填入)。
+        # persistent=True: 必须随 checkpoint 保存, 否则推理时口径不同。
+        self.register_buffer('loge_mu', torch.zeros(1, N, 1), persistent=True)
+        self.register_buffer('loge_std', torch.ones(1, N, 1), persistent=True)
+        self._loge_stats_ready = False
+        # 统计收集态: 训练前用它扫一遍训练池, 再 finish 写入 buffer
+        self._collect_loge = False
+        self._loge_acc = None
+        self._loge_acc_sq = None
+        self._loge_n = 0
 
         self.edges = PHYSICS_EDGES_MIN
         self.register_buffer('edge_src',
@@ -253,16 +275,58 @@ class MinimalPhysicsGAT(nn.Module):
         self.register_buffer('dw_mask', m.view(1, N, 1), persistent=False)
 
     # ── 特征标准化 ─────────────────────────────────────────
-    @staticmethod
-    def _standardize(feat: Dict[str, torch.Tensor], T_c: int) -> torch.Tensor:
+    def _standardize(self, feat: Dict[str, torch.Tensor],
+                     T_c: int) -> torch.Tensor:
         ifc = feat['node_if'] / 10.0                                  # Hz / 10
         logE = feat['node_energy']
-        logE = (logE - logE.mean(dim=1, keepdim=True)) \
-            / (logE.std(dim=1, keepdim=True, unbiased=False) + 1.0)
+        if self._collect_loge:
+            # 训练前统计用: 累积 coarse logE 的一阶/二阶矩 (逐节点)
+            e = logE.detach()
+            if self._loge_acc is None:
+                self._loge_acc = e.sum(dim=(0, 2))
+                self._loge_acc_sq = (e ** 2).sum(dim=(0, 2))
+            else:
+                self._loge_acc = self._loge_acc + e.sum(dim=(0, 2))
+                self._loge_acc_sq = self._loge_acc_sq + (e ** 2).sum(dim=(0, 2))
+            self._loge_n += e.shape[0] * e.shape[2]
+        if self.feat_norm == 'fixed_node':
+            logE = (logE - self.loge_mu) / (self.loge_std + 1.0)
+        else:
+            logE = (logE - logE.mean(dim=1, keepdim=True)) \
+                / (logE.std(dim=1, keepdim=True, unbiased=False) + 1.0)
         bwc = feat['node_bw'] / 5.0
         per = feat['node_persist'].unsqueeze(-1).expand(
             -1, -1, T_c)
         return torch.stack([ifc, logE, bwc, per], dim=-1)
+
+    # ── 训练集 logE 统计 (feat_norm='fixed_node' 用) ──────────
+    @torch.no_grad()
+    def start_loge_stats(self):
+        """开始累积 coarse logE 的逐节点统计 (供 fit_loge_stats 使用)。"""
+        self._collect_loge = True
+        self._loge_acc, self._loge_acc_sq, self._loge_n = None, None, 0
+
+    @torch.no_grad()
+    def finish_loge_stats(self) -> None:
+        """结束累积, 把 (mu, std) 写入 buffer。之后 forward 用固定常数。"""
+        self._collect_loge = False
+        if self._loge_acc is None or self._loge_n == 0:
+            raise RuntimeError('start_loge_stats 之后没有累积到任何样本')
+        n = float(self._loge_n)
+        mu = self._loge_acc / n                                     # [N]
+        var = (self._loge_acc_sq / n - mu ** 2).clamp_min(1e-8)
+        self.loge_mu.copy_(mu.view(1, -1, 1))
+        self.loge_std.copy_(var.sqrt().view(1, -1, 1))
+        self._loge_stats_ready = True
+        self._loge_acc, self._loge_acc_sq, self._loge_n = None, None, 0
+
+    def set_loge_stats(self, mu, std) -> None:
+        """直接写入统计量 (消融脚本从缓存 npz 载入时用)。"""
+        self.loge_mu.copy_(torch.as_tensor(mu, dtype=self.loge_mu.dtype)
+                           .view(1, -1, 1))
+        self.loge_std.copy_(torch.as_tensor(std, dtype=self.loge_std.dtype)
+                            .view(1, -1, 1))
+        self._loge_stats_ready = True
 
     def forward(self, feat: Dict[str, torch.Tensor],
                 presence: Optional[torch.Tensor] = None,

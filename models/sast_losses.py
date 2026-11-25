@@ -218,11 +218,38 @@ def renyi_2d_loss(tfr: torch.Tensor,
 
 
 def _h2_band(tfr: torch.Tensor, freqs: torch.Tensor, region: FreqRegion,
-             alpha: int = 2, eps: float = 1e-8) -> torch.Tensor:
-    """单个频带的 2D Rényi 熵 (标量)。口径与 renyi_2d_loss 完全一致。"""
+             alpha: int = 2, eps: float = 1e-8,
+             per_frame: bool = True) -> torch.Tensor:
+    """单个频带的 Rényi-2 熵 (标量)。
+
+    ``per_frame=True`` (默认, 2026-11-21 起): **逐帧沿频率轴归一化**后对时间
+    取平均, 即 ``H(f|t)``。``per_frame=False`` 是旧口径: 在 (f,t) 联合归一化,
+    即 ``renyi_2d_loss`` 的 H(f,t)。
+
+    WHY 必须用逐帧口径 (2026-11-21): 联合归一化的 ``H(f,t)`` 可以分解为
+
+        H(f,t) = H(f|t) + H(t)
+
+    (可分情形严格成立; 实测联合值 − 逐帧值 = 7.20-7.57, log T = 7.601)。
+    于是它对**跨帧能量调制**完全开放: 守恒重排把带内能量压到 1/W_main≈0.163,
+    模型只要在暗帧保持大 β、在亮帧把 β 砸到 0.05 (退化为 S_base, 保留 100%
+    能量), 就能把二维概率质量堆到少数帧上, 白拿 H(t) 的下降 —— 而这条通道的
+    量程是 log T ≈ 7.6 nats, 远大于"提高逐帧频率锐度"能拿到的 2.9-3.2 nats。
+    实测空转样本上 w_BPF 与带内能量的逐帧相关为 −0.42 (低负荷 −0.74), 且
+    0.25-0.80 s 的暗窗里 58% 的带内质量集中在 27.5% 的帧上。
+
+    逐帧归一化后每帧 Σ_f p(f|t) ≡ 1, 跨帧幅度调制对 H(f|t) **数学上零收益**,
+    模型只剩"提高每帧频率锐度"这一条合法路径。λ 无需重标定: 可分情形下
+    逐帧值 = 联合值 − log T 只差一个常数, 梯度量级不变。
+    """
     w_f = region_weights(freqs, [region])[0]
     m = w_f > 0.0
     t = (tfr[:, m, :] * w_f[m].view(1, -1, 1)).clamp(min=eps)
+    if per_frame:
+        p = t / t.sum(dim=1, keepdim=True).clamp(min=eps)          # [B, F_r, T]
+        h_t = (torch.log((p ** alpha).sum(dim=1).clamp(min=eps))
+               / (1.0 - alpha))                                    # [B, T]
+        return h_t.mean()
     p = t / t.sum(dim=(1, 2), keepdim=True).clamp(min=eps)
     return (torch.log((p ** alpha).sum(dim=(1, 2)).clamp(min=eps))
             / (1.0 - alpha)).mean()
@@ -269,8 +296,10 @@ def soft_entropy_hinge(tfr_enhanced: torch.Tensor, tfr_raw: torch.Tensor,
     for region in regions:
         if region.f_type not in SOFT_F_TYPES:
             continue      # 硬带 (含 BPF) 仍由 renyi_2d_loss 最小化熵
-        h_raw = _h2_band(tfr_raw, freqs, region).detach()      # 单侧: 不推 E_raw
-        h_enh = _h2_band(tfr_enhanced, freqs, region)
+        # per_frame=False: 本项只在 v3 遗留总损失里用, delta_H=0.55 是按联合
+        # 口径标的; 改口径会让这个阈值失去意义 (2026-11-21)
+        h_raw = _h2_band(tfr_raw, freqs, region, per_frame=False).detach()
+        h_enh = _h2_band(tfr_enhanced, freqs, region, per_frame=False)
         loss = loss + torch.relu((h_raw - delta_H) - h_enh)
         n += 1
     return loss / max(1, n)

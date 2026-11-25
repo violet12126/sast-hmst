@@ -81,6 +81,11 @@ from models.sast_nodes import (
 LOW_BETA_MAX_HZ = 10.0
 BETA_RAMP_HI_HZ = 12.0
 
+# 节点带外背景的固定 β (2026-11-21)。背景噪声被重排压暗的幅度是设计常数,
+# 不能随某条谱线某刻的亮暗而变 —— 见 band_beta_map 内的实测依据。
+# 取 0.90 是历史上 w_BPF 的典型工作点, 保证整体衰减水平不变。
+BACKGROUND_BETA = 0.90
+
 
 def prior_w_node(regions: List[FreqRegion], B: int, T: int,
                  device=None, dtype=None) -> torch.Tensor:
@@ -104,9 +109,17 @@ def band_beta_map(w_node: torch.Tensor, q: torch.Tensor, freqs: torch.Tensor,
     单公式 T = (1-β)·S_base + β·R_long 统一覆盖全频段。β 在频率轴上分段连续:
 
         [0, 10):   β ≡ 0  (默认)  |  β = w_LOW(t)·q(f,t)  (low_squeeze=True)
-        [10, 36):  β = ramp(f) · w_BPF(t)  升余弦 0→1 over (10, 12); 12 Hz 后 ramp ≡ 1
-        [36, 90):  β = w_BPF(t)                       BPF 带 + 53-90 空带
-        [90, F):   β = w_2xBPF(t)                     2xBPF 带 + >105 空带
+        [10, 34):  β = ramp(f) · w_bg      升余弦 0→1 over (10, 12); 12 Hz 后 ramp ≡ 1
+        [34, 36):  w_bg → w_BPF(t)         2 Hz 升余弦
+        [36, 53):  β = w_BPF(t)            BPF 节点带
+        [53, 55):  w_BPF(t) → w_bg         2 Hz 升余弦
+        [55, 88):  β = w_bg                空带 (背景常数)
+        [88, 90):  w_bg → w_2xBPF(t)       2 Hz 升余弦
+        [90, 103): β = w_2xBPF(t)          2xBPF 节点带
+        [103, 105): w_2xBPF(t) → w_bg      2 Hz 升余弦
+        [105, F):  β = w_bg                空化/水力空带
+
+    节点带内才跟随时变的 w(t); 带外一律 ``BACKGROUND_BETA`` (2026-11-21)。
 
     斜坡起止点由 BETA_RAMP_HI_HZ / LOW_BETA_MAX_HZ 给出 (可在实例上覆盖),
     与 ``alpha`` 已解耦 —— 见下方段落。
@@ -163,30 +176,50 @@ def band_beta_map(w_node: torch.Tensor, q: torch.Tensor, freqs: torch.Tensor,
     # 一旦 ramp_hi > 36 就会在 36 Hz 切出一个台阶。定稿 ramp_hi=12 时两种写法
     # 逐位相同。
     ramp_f = (ramp if ramp is not None else (1.0 - alpha)).view(1, F, 1)
-    # [LOW_BETA_MAX_HZ, 88): 斜坡 × w_BPF (斜坡在 ramp_hi 饱和)
-    beta = beta + ((f >= f_low_max) & (f < 88.0)).to(dtype) * ramp_f * w_bpf
 
-    # [88, 90) 与 [103, 105): 2 Hz 升余弦过渡; [90, 103): w_2xBPF;
-    # [105, ∞): **回到 w_BPF** —— 105 Hz 以上是空化/水力空带, 不是 2xBPF
-    # 分量。旧实现把 f≥90 全部绑在 w_2xBPF 上, 空转 (w_2x≈0.22) 时整段
-    # 105-250 Hz 背景不再被 1/W_main 压暗, 在 90 Hz 切出 3.7 倍的亮暗台阶
-    # (实测 53-90 保留 0.219 vs 105-250 保留 0.816)。剥离后台阶收窄到
-    # 90-105 这一条带本身, 不再波及整段高频。
+    # ── 带外背景用**常数** β, 不跟随时变的 w(t) (2026-11-21) ────────────
+    # 旧实现把 [10,36) / [53,90) / [105,∞) 全部绑在 w_BPF(t) 上, 于是节点
+    # 权重一抖, 整片背景的衰减倍数就跟着抖: 守恒重排的 1/W_main≈0.163 只在
+    # β 大的帧生效, β 掉到 0.05 的帧背景立刻恢复 100% 亮度。实测空转样本
+    # w_BPF 在 0.25-0.80 s 掉到 0.074 时, [105,250) 的 T/S_base 从 0.256
+    # 跳到 0.939 (3.7×), [53,90) 是 3.5×, 逐帧总能量峰谷比 3.84 —— 在图上
+    # 就是贯穿全频段的垂直亮帘。
+    #
+    # 物理上背景噪声的衰减幅度是**设计常数**, 没有理由随某条谱线在那一刻
+    # 是亮是暗而变。故: 节点带内保留时变 w, 带外一律 BACKGROUND_BETA, 每个
+    # 节点边界加 2 Hz 升余弦过渡以避免切出频率台阶。
     def _cos_blend(x, lo, hi):
         t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0)
         return 0.5 * (1.0 - torch.cos(torch.pi * t))
 
-    w_bg = w_bpf
-    m_up = (f >= 88.0) & (f < 90.0)          # w_BPF -> w_2x
-    m_2x = (f >= 90.0) & (f < 103.0)         # 纯 w_2x
-    m_dn = (f >= 103.0) & (f < 105.0)        # w_2x -> w_bg
-    m_bg = (f >= 105.0)                      # 空带
+    w_bg = torch.full_like(w_bpf, float(BACKGROUND_BETA))
+    # [f_low_max, 34): 斜坡 × w_bg   [34,36): w_bg -> w_BPF
+    m_lo = (f >= f_low_max) & (f < 34.0)
+    m_b1 = (f >= 34.0) & (f < 36.0)
+    # [36,53): w_BPF              [53,55): w_BPF -> w_bg   [55,88): w_bg
+    m_bpf = (f >= 36.0) & (f < 53.0)
+    m_b2 = (f >= 53.0) & (f < 55.0)
+    m_bg1 = (f >= 55.0) & (f < 88.0)
+    # [88,90): w_bg -> w_2x   [90,103): w_2x   [103,105): w_2x -> w_bg
+    # [105,∞): w_bg —— 105 Hz 以上是空化/水力空带, 不是 2xBPF 分量
+    m_up = (f >= 88.0) & (f < 90.0)
+    m_2x = (f >= 90.0) & (f < 103.0)
+    m_dn = (f >= 103.0) & (f < 105.0)
+    m_bg2 = (f >= 105.0)
+    k_b1 = _cos_blend(f, 34.0, 36.0)
+    k_b2 = _cos_blend(f, 53.0, 55.0)
     k_up = _cos_blend(f, 88.0, 90.0)
     k_dn = _cos_blend(f, 103.0, 105.0)
-    beta = beta + m_up.to(dtype) * ((1 - k_up) * w_bpf + k_up * w_2x)
+
+    beta = beta + m_lo.to(dtype) * ramp_f * w_bg
+    beta = beta + m_b1.to(dtype) * ((1 - k_b1) * w_bg + k_b1 * w_bpf)
+    beta = beta + m_bpf.to(dtype) * w_bpf
+    beta = beta + m_b2.to(dtype) * ((1 - k_b2) * w_bpf + k_b2 * w_bg)
+    beta = beta + m_bg1.to(dtype) * w_bg
+    beta = beta + m_up.to(dtype) * ((1 - k_up) * w_bg + k_up * w_2x)
     beta = beta + m_2x.to(dtype) * w_2x
     beta = beta + m_dn.to(dtype) * ((1 - k_dn) * w_2x + k_dn * w_bg)
-    beta = beta + m_bg.to(dtype) * w_bg
+    beta = beta + m_bg2.to(dtype) * w_bg
 
     return beta.clamp(0.0, 1.0)
 

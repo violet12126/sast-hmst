@@ -115,7 +115,9 @@ def build_split(y_tr: np.ndarray, y_te: np.ndarray, seed: int = SEED):
 
 
 def summarize(splits):
-    print('切分统计 (应为 训练 2396 / 验证 450 / 测试 752):')
+    # 注: 随机切分是 2396/450/752; Block 切分是 6272/640/1888。
+    # 这里只打印实际值, 不再写死某一套口径 (2026-11-25)。
+    print('切分统计:')
     for k in ('train', 'val', 'test'):
         per = np.bincount([c for c, _ in splits[k]], minlength=N_CLASS)
         print(f'  {k:5s} n={len(splits[k]):5d}  per-class={per.tolist()}')

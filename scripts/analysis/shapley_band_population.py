@@ -38,7 +38,8 @@ if str(ROOT) not in sys.path:
 
 import torch                                                  # noqa: E402
 
-from explain_sast import (                                    # noqa: E402
+from explain_sast import (
+    render_tensor,                                    # noqa: E402
     BANDS, build_background, image_peak, run_shapley,
 )
 from models.sast_v4 import SASTv4                             # noqa: E402
@@ -104,6 +105,8 @@ def main():
     ap.add_argument('--bg_samples', type=int, default=40)
     ap.add_argument('--mode', default='centered_logit',
                     choices=['centered_logit', 'prob'])
+    ap.add_argument('--save_per_sample', action='store_true',
+                    help='额外保存逐样本 phi 与预测类, 便于按"判对/判错"分组')
     ap.add_argument('--out', type=Path,
                     default=ROOT / 'results' / 'shapley_band_population.json')
     args = ap.parse_args()
@@ -162,6 +165,7 @@ def main():
     M = len(BANDS)
     phi_sum = np.zeros((5, M)); abs_sum = np.zeros((5, M))
     cnt = np.zeros(5, dtype=int)
+    per_sample = []          # (class, pool_idx, pred, phi[:, class])
     for n, (c, i) in enumerate(items):
         x = torch.from_numpy(np.asarray(src[i], np.float32)).unsqueeze(0).to(device)
         with torch.no_grad():
@@ -172,6 +176,10 @@ def main():
         vmax = image_peak(mag, freqs)
         phi, _ = run_shapley(cnn, mag, freqs, t, bg, vmax, device,
                              mode=args.mode)
+        with torch.no_grad():
+            lg = cnn(render_tensor(mag, freqs, t, vmax).unsqueeze(0).to(device))[0]
+        pred = int(lg.argmax())
+        per_sample.append((c, int(i), pred, phi[:, c].copy()))
         phi_sum[c] += phi[:, c]
         abs_sum[c] += np.abs(phi[:, c])
         cnt[c] += 1
@@ -198,6 +206,13 @@ def main():
         ra = abs_mean[c, i5] / max(np.mean(abs_mean[c, others]), 1e-9)
         print(f'  {CLASS_NAMES[c]:6s}  signed 比={r:6.2f}   |phi| 比={ra:6.2f}')
 
+    if args.save_per_sample:
+        np.savez(str(args.out).replace('.json', '_per_sample.npz'),
+                 cls=np.array([t[0] for t in per_sample]),
+                 idx=np.array([t[1] for t in per_sample]),
+                 pred=np.array([t[2] for t in per_sample]),
+                 phi=np.stack([t[3] for t in per_sample]))
+        print('per-sample ->', str(args.out).replace('.json', '_per_sample.npz'))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     json.dump({'bands': [list(b) for b in BANDS], 'source': args.source,
                'n_per_class': cnt.tolist(),
